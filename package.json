@@ -1,0 +1,14 @@
+{
+  "name": "campuspulse",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CampusPulse — all-in-one campus super-app for the IIT Bombay Techfest × AWS ShipIt Challenge, built on AWS Free Tier.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test backend/tests/*.test.js"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

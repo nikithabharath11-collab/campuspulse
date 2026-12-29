@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="CampusPulse">
+  <rect width="64" height="64" rx="18" fill="#14241E"/>
+  <path d="M17 47V31.2C17 22.6 23.6 16.5 32 16.5S47 22.6 47 31.2V47" fill="none" stroke="#F3E6D4" stroke-width="2.3" stroke-linecap="round"/>
+  <path d="M15.5 47h33" fill="none" stroke="#E7C7A4" stroke-width="2.1" stroke-linecap="round"/>
+  <path d="M13 35.2h8.4l3.2-8.6 5.6 16.6 4.2-11.4H51" fill="none" stroke="#C85A32" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="48.2" cy="15.4" r="3.1" fill="#2F9A72"/>
+</svg>

@@ -1,0 +1,443 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: CampusPulse — campus app for VIT Vellore on AWS Free Tier (Cognito, API Gateway HTTP API, Lambda, DynamoDB TTL, Comprehend, SNS, CloudWatch, Budgets, S3).
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 20
+    MemorySize: 256
+    Architectures:
+      - x86_64
+  HttpApi:
+    CorsConfiguration:
+      AllowOrigins:
+        - '*'
+      AllowHeaders:
+        - content-type
+        - authorization
+      AllowMethods:
+        - GET
+        - POST
+        - OPTIONS
+    Auth:
+      Authorizers:
+        CognitoJwt:
+          JwtConfiguration:
+            issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${CampusPulseUserPool}
+            audience:
+              - !Ref CampusPulseUserPoolClient
+          IdentitySource: $request.header.Authorization
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    Description: Deployment environment label.
+  AlertEmail:
+    Type: String
+    Description: Email address for budget alerts and operational alarms. Confirm any SNS subscription email after deploy.
+
+Resources:
+  CampusPulseUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: campuspulse-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: name
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+        - Name: hostel
+          AttributeDataType: String
+          Mutable: true
+        - Name: year
+          AttributeDataType: String
+          Mutable: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      UserPoolTags:
+        Project: CampusPulse
+
+  CampusPulseUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: campuspulse-web
+      UserPoolId: !Ref CampusPulseUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+      PreventUserExistenceErrors: ENABLED
+      ReadAttributes:
+        - email
+        - name
+        - custom:hostel
+        - custom:year
+      WriteAttributes:
+        - email
+        - name
+        - custom:hostel
+        - custom:year
+
+  CampusPulseAdminsGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: admins
+      UserPoolId: !Ref CampusPulseUserPool
+      Description: Campus staff who can resolve Wi-Fi tickets and remove board posts.
+
+  CampusPulseTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub campuspulse-${EnvironmentName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub campuspulse-frontend-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Project
+          Value: CampusPulse
+
+  CampusPulseLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/campuspulse-api
+      RetentionInDays: 7
+
+  CampusPulseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: campuspulse-api
+      CodeUri: ../backend/
+      Handler: src/index.handler
+      Description: CampusPulse API, Pulse Engine, AI brief, and S3 frontend reader.
+      LoggingConfig:
+        LogGroup: !Ref CampusPulseLogGroup
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref CampusPulseTable
+          FRONTEND_BUCKET: !Ref FrontendBucket
+          USER_POOL_ID: !Ref CampusPulseUserPool
+          USER_POOL_CLIENT_ID: !Ref CampusPulseUserPoolClient
+          COMPREHEND_ENABLED: '1'
+          SNS_TOPIC_ARN: !Ref TicketAlertTopic
+          DASHBOARD_NAME: campuspulse
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref CampusPulseTable
+        - S3ReadPolicy:
+            BucketName: !Ref FrontendBucket
+        - Statement:
+            - Effect: Allow
+              Action:
+                - comprehend:DetectSentiment
+                - comprehend:DetectKeyPhrases
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - sns:Publish
+                - sns:Subscribe
+                - sns:ListSubscriptionsByTopic
+              Resource: !Ref TicketAlertTopic
+            - Effect: Allow
+              Action:
+                - sns:Unsubscribe
+              Resource: '*'
+      Events:
+        Root:
+          Type: HttpApi
+          Properties:
+            Path: /
+            Method: ANY
+        PublicGet:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: GET
+        PublicOptions:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: OPTIONS
+        AuthLocal:
+          Type: HttpApi
+          Properties:
+            Path: /api/auth/{proxy+}
+            Method: POST
+        WriteApi:
+          Type: HttpApi
+          Properties:
+            Path: /api/{proxy+}
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+        PersonalGet:
+          Type: HttpApi
+          Properties:
+            Path: /api/me
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+        PersonalGetProxy:
+          Type: HttpApi
+          Properties:
+            Path: /api/me/{proxy+}
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+        AdminGet:
+          Type: HttpApi
+          Properties:
+            Path: /api/admin
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+        AdminGetProxy:
+          Type: HttpApi
+          Properties:
+            Path: /api/admin/{proxy+}
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+
+  TicketAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: campuspulse-ticket-alerts
+      DisplayName: CampusPulse ticket alerts
+
+  OpsAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: campuspulse-ops
+      DisplayName: CampusPulse operations
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  CampusPulseDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: campuspulse
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda invocations and errors",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "campuspulse-api", {"stat": "Sum"}],
+                  [".", "Errors", ".", ".", {"stat": "Sum"}]
+                ],
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda duration p95",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/Lambda", "Duration", "FunctionName", "campuspulse-api", {"stat": "p95"}]
+                ],
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "API 4xx and 5xx",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/ApiGateway", "4xx", "ApiId", "${ServerlessHttpApi}"],
+                  [".", "5xx", ".", "."]
+                ],
+                "stat": "Sum",
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "API latency",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/ApiGateway", "Latency", "ApiId", "${ServerlessHttpApi}", {"stat": "p95"}]
+                ],
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB consumed capacity",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "campuspulse-${EnvironmentName}", {"stat": "Sum"}],
+                  [".", "ConsumedWriteCapacityUnits", ".", ".", {"stat": "Sum"}]
+                ],
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB throttles",
+                "region": "${AWS::Region}",
+                "metrics": [
+                  ["AWS/DynamoDB", "ReadThrottleEvents", "TableName", "campuspulse-${EnvironmentName}", {"stat": "Sum"}],
+                  [".", "WriteThrottleEvents", ".", ".", {"stat": "Sum"}]
+                ],
+                "period": 300
+              }
+            }
+          ]
+        }
+
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: campuspulse-lambda-errors
+      AlarmDescription: CampusPulse Lambda reported one or more errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: campuspulse-api
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: campuspulse-api-5xx
+      AlarmDescription: CampusPulse HTTP API returned one or more 5xx responses.
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref ServerlessHttpApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref OpsAlertTopic
+
+  CampusPulseBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: campuspulse-monthly
+        BudgetLimit:
+          Amount: 1
+          Unit: USD
+        TimeUnit: MONTHLY
+        BudgetType: COST
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+Outputs:
+  ApiUrl:
+    Description: Public CampusPulse URL (API Gateway HTTP API).
+    Value: !GetAtt ServerlessHttpApi.ApiEndpoint
+  FrontendBucketName:
+    Description: S3 bucket for the zero-build frontend.
+    Value: !Ref FrontendBucket
+  TableName:
+    Description: DynamoDB single-table name.
+    Value: !Ref CampusPulseTable
+  FunctionName:
+    Description: Lambda function name.
+    Value: !Ref CampusPulseFunction
+  UserPoolId:
+    Description: Cognito user pool id.
+    Value: !Ref CampusPulseUserPool
+  UserPoolClientId:
+    Description: Cognito app client id.
+    Value: !Ref CampusPulseUserPoolClient
+  TicketAlertTopicArn:
+    Description: SNS topic for per-student Wi-Fi ticket emails.
+    Value: !Ref TicketAlertTopic
+  DashboardName:
+    Description: CloudWatch dashboard name.
+    Value: campuspulse
+  AlertEmail:
+    Description: Address that receives budget and alarm mail.
+    Value: !Ref AlertEmail
